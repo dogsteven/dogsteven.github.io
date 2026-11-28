@@ -9,7 +9,6 @@ import 'katex/dist/katex.min.css';
 export async function getStaticPaths() {
   const posts = await getCollection('blog');
   return posts
-    .filter((post) => !post.data.draft)
     .map((post) => {
       const slug = postSlug(post);
       return {
