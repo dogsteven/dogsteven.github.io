@@ -4,7 +4,7 @@ description: "Representing imperative workflow scripts as asymmetric coroutines 
 date: 2026-11-30
 tags:
   - Graphene
-draft: true
+draft: false
 ---
 
 ## The Need for External Control
@@ -53,14 +53,7 @@ We need an execution model that preserves the natural structure of imperative co
 
 ## Asymmetric Coroutines
 
-One way to achieve this is to represent the workflow as an asymmetric coroutine, conceptually:
-
-```csharp
-interface IAsymmetricCoroutine<TYielded, TResumed>
-{
-    public TYielded? Next(TResumed resumed);
-}
-```
+One way to achieve this is to represent the workflow as an asymmetric coroutine.
 
 An asymmetric coroutine establishes a caller-callee relationship. The caller resumes the coroutine, and the coroutine executes until it yields control back to the caller.
 
