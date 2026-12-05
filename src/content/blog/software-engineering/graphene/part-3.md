@@ -9,7 +9,7 @@ draft: false
 
 ## Implementing the Async Workflow Adapter
 
-In Part 2, I introduced asymmetric coroutines as the execution model for imperative workflows. The execution engine drives the workflow by providing command outcomes and receiving subsequent commands.
+In [Part 2](/blog/software-engineering/graphene/part-2), I introduced asymmetric coroutines as the execution model for imperative workflows. The execution engine drives the workflow by providing command outcomes and receiving subsequent commands.
 
 This post describes how to implement this model in C# using asynchronous methods and rendezvous channels.
 
@@ -108,8 +108,6 @@ public sealed class PaymentWorkflow : AsyncWorkflowBase<PaymentCommand, PaymentO
     }
 }
 ```
-
-The workflow remains imperative: its execution order, conditional branches, and asynchronous control flow are expressed directly in C#. The context provides the means to request execution without transferring execution ownership to the workflow implementation.
 
 ## Rendezvous Channels
 

@@ -9,7 +9,7 @@ draft: false
 
 ## The Need for External Control
 
-In the previous post, I introduced the payment workflow and the idea of Durable Execution.
+In the [previous post](/blog/software-engineering/graphene/part-1), I introduced the payment workflow and the idea of Durable Execution.
 
 The workflow is written as ordinary imperative code. However, its execution is not supposed to be entirely autonomous. The execution engine needs to control its progression: it decides when the workflow advances, handles the commands it produces, and provides their outcomes.
 
