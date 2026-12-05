@@ -7,11 +7,12 @@ tags:
 draft: false
 ---
 
-## Implementing the Async Workflow Adapter
+In [Part 2](/blog/software-engineering/graphene/part-2), I introduced asymmetric coroutines as the execution model for imperative workflows. The model has two participants with complementary responsibilities:
 
-In Part 2, I introduced asymmetric coroutines as the execution model for imperative workflows. The execution engine drives the workflow by providing command outcomes and receiving subsequent commands.
+- The workflow sends a command and waits for its outcome.
+- The execution engine waits for a command, executes it, and sends back its outcome.
 
-This post describes how to implement this model in C# using asynchronous methods and rendezvous channels.
+I want to implement this interaction model using ordinary C# async methods. This requires a way for the workflow and the execution engine to communicate and synchronize their execution.
 
 ## Stateful Transition Systems
 
@@ -37,13 +38,15 @@ public interface IWorkflowCoroutine<TCommand, TOutcome>
 }
 ```
 
-`AdvanceAsync` supplies the outcome of a previously issued command and returns the result of the next advancement. An advancement can produce a command, indicate normal completion, or report a failure.
+`AdvanceAsync` supplies the outcome of a previously issued command and advances the coroutine. An advancement can produce a command, indicate normal completion, or report a failure.
 
 ## Representing an Async Workflow
 
-The workflow programming model should preserve the imperative nature of orchestration code. Developers should be able to describe a process using ordinary C# control flow, without taking ownership of its execution.
+The asymmetric coroutine model defines how the workflow and execution engine interact. I want workflow authors to express this interaction through ordinary imperative C# code.
 
-This is why the workflow receives an `IAsyncWorkflowContext<TCommand, TOutcome>` rather than implementing command execution itself.
+The workflow needs to submit commands and wait for their outcomes, while the execution engine remains responsible for receiving and executing those commands. To support this, I introduce a context object as the boundary between the workflow and the execution engine.
+
+The workflow receives an `IAsyncWorkflowContext<TCommand, TOutcome>` and uses it to submit commands:
 
 ```csharp
 public interface IAsyncWorkflowContext<in TCommand, TOutcome>
@@ -57,9 +60,7 @@ public interface IAsyncWorkflow<out TCommand, TOutcome>
 }
 ```
 
-The context establishes the boundary between orchestration and execution. Workflow developers describe what the process should do and use the context whenever an operation needs to be executed. Graphene retains responsibility for executing those operations and controlling the workflow's progression.
-
-The workflow author therefore retains the familiar imperative programming model, while the execution mechanism remains under Graphene's control.
+`ExecuteAsync` submits a command and waits for its outcome. This gives the workflow author an imperative programming model while allowing Graphene to take control of command execution and workflow progression.
 
 The payment workflow from Part 2 can be expressed using this interface:
 
@@ -74,7 +75,7 @@ public sealed class PaymentWorkflow : AsyncWorkflowBase<PaymentCommand, PaymentO
     {
         _orderInfo = orderInfo;
         _gatewayTimeout = gatewayTimeout;
-        _paymentStatus = null;
+        _paymentStatus = "pending";
     }
 
     public async Task ExecuteAsync(IAsyncWorkflowContext<PaymentCommand, PaymentOutcome> context)
@@ -109,11 +110,11 @@ public sealed class PaymentWorkflow : AsyncWorkflowBase<PaymentCommand, PaymentO
 }
 ```
 
-The workflow remains imperative: its execution order, conditional branches, and asynchronous control flow are expressed directly in C#. The context provides the means to request execution without transferring execution ownership to the workflow implementation.
-
 ## Rendezvous Channels
 
-The adapter uses rendezvous channels to synchronize the async workflow and the coroutine driver.
+The interaction between the workflow and the execution engine requires synchronization at each command exchange. When the workflow submits a command, the execution engine must receive it before the workflow proceeds. Similarly, the workflow must wait until the execution engine provides the corresponding outcome.
+
+I use synchronous handoff for both exchanges. A rendezvous channel provides this behavior: a sender waits until a receiver accepts its value, and a receiver waits until a sender provides one.
 
 ```csharp
 public interface IRendezvousChannel<TValue>
@@ -166,7 +167,9 @@ The channel implementation is independent of the workflow adapter. Its task-base
 
 ## Bridging Async Workflows and Workflow Coroutines
 
-The adapter connects `IAsyncWorkflow` to `IWorkflowCoroutine` through two rendezvous channels:
+With the programming model and synchronization primitive in place, I can implement the adapter that connects `IAsyncWorkflow` to `IWorkflowCoroutine`.
+
+The adapter uses two rendezvous channels:
 
 ```csharp
 private readonly IRendezvousChannel<CommandMessage<TCommand>?> _commandMessageChannel;
@@ -175,7 +178,7 @@ private readonly IRendezvousChannel<TOutcome> _outcomeChannel;
 
 `_commandMessageChannel` transfers commands and workflow termination notifications from the async workflow to the adapter. `_outcomeChannel` transfers command outcomes from the adapter to the async workflow.
 
-The two channels form the communication protocol between the participants. From the workflow's perspective, `ExecuteAsync` sends a command and waits for its outcome. From the adapter's perspective, `AdvanceAsync` supplies an outcome and waits for the next command message.
+These channels implement the two directions of communication in the asymmetric coroutine model. The workflow sends a command through `_commandMessageChannel` and waits for an outcome through `_outcomeChannel`. The adapter receives the command and later supplies its outcome.
 
 ### Command Messages
 
@@ -207,9 +210,9 @@ A non-null message with `IsSuccess` set to `true` represents a command. A non-nu
 
 The async workflow context implements the workflow's side of the communication protocol.
 
-When `ExecuteAsync` is invoked, the context sends a command message through `_commandMessageChannel` and waits for the corresponding outcome through `_outcomeChannel`. The workflow remains suspended at that operation until the outcome is received.
+When `ExecuteAsync` is invoked, the context sends a command message through `_commandMessageChannel` and waits for the corresponding outcome through `_outcomeChannel`. The rendezvous channels synchronize these operations with the adapter.
 
-If either channel reports a shutdown request, the context propagates it through `WorkflowShutdownException`, allowing the asynchronous workflow to terminate.
+If either channel reports a shutdown request, the context throws `WorkflowShutdownException`. This exception unwinds the asynchronous workflow's call stack, allowing the workflow to terminate when the adapter shuts down. The adapter handles this exception separately from ordinary workflow failures.
 
 ```csharp
 public sealed class WorkflowShutdownException : Exception {}
@@ -250,9 +253,9 @@ public sealed class ChannelBasedAsyncWorkflowContext<TCommand, TOutcome> : IAsyn
 
 The coroutine adapter implements the other side of the communication protocol. It runs the asynchronous workflow and exposes its progression through `IWorkflowCoroutine<TCommand, TOutcome>`.
 
-The adapter starts the asynchronous workflow but does not immediately let it proceed. `StartWorkflowAsync` first waits for an outcome through `_outcomeChannel`. This initial handoff activates the workflow.
+The adapter starts the asynchronous workflow but does not immediately let it proceed. `StartWorkflowAsync` first waits for an outcome through `_outcomeChannel`. The first call to `AdvanceAsync` supplies this initial value and activates the workflow.
 
-After activation, the workflow executes until it reaches an `ExecuteAsync` call. The context then sends a command through `_commandMessageChannel` and waits for its outcome. Meanwhile, `AdvanceAsync` supplies that outcome and receives the next command message.
+After activation, the workflow runs until it reaches an `ExecuteAsync` call. The context sends a command through `_commandMessageChannel` and waits for its outcome. Meanwhile, `AdvanceAsync` supplies that outcome through `_outcomeChannel` and receives the next command message.
 
 The adapter translates the received message into a coroutine advancement:
 
@@ -380,11 +383,19 @@ public sealed class WorkflowCoroutineAdapterForAsyncWorkflow<TCommand, TOutcome>
 }
 ```
 
-Accesses to a workflow coroutine instance are expected to be serialized, which is guaranteed by the semaphore in this implementation. The semaphore may not be necessary in the real implementation when serialization is already guaranteed by the caller.
+Accesses to a workflow coroutine instance are expected to be serialized, which is guaranteed by the semaphore in this implementation. The semaphore may not be necessary in the actual implementation when serialization is already guaranteed by the caller.
+
+### Limitation: Shutdown Exception Propagation
+
+The adapter currently uses `WorkflowShutdownException` as a control-flow signal. When either rendezvous channel is shut down, `IAsyncWorkflowContext.ExecuteAsync` throws this exception. `StartWorkflowAsync` catches it outside the workflow's `ExecuteAsync` call and treats it as workflow termination.
+
+This mechanism relies on the exception propagating through the workflow's call stack. However, `WorkflowShutdownException` derives from `Exception`, so ordinary exception handling in workflow code can intercept it. For example, a `catch (Exception)` surrounding a call to `context.ExecuteAsync` will also catch the shutdown signal. If the workflow swallows or replaces the exception, it may continue executing after shutdown has been requested, and the adapter can no longer rely on the exception to unwind the workflow.
+
+Consequently, workflow authors must be aware of this infrastructure exception and ensure that their exception handling never consumes it. This imposes an artificial constraint on otherwise ordinary C# code: an exception used internally by the adapter becomes something that workflow authors must account for in their own error handling.
 
 ## What's Next
 
-With the async workflow adapter in place, the next post will focus on designing the execution engine. The discussion will cover the engine's responsibilities, its interaction with workflow coroutines, and how command execution fits into the overall workflow execution model.
+With the async workflow adapter in place, the next post will focus on designing the execution engine. I'll examine its responsibilities, its interaction with workflow coroutines, and how command execution fits into the overall execution model.
 
 ## Appendix A: Task-Based Rendezvous Channel
 

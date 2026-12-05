@@ -6,6 +6,7 @@ import sitemap from '@astrojs/sitemap';
 import { unified } from '@astrojs/markdown-remark';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import rehypeMermaid from "rehype-mermaid";
 
 // Serve the Pagefind index from dist/ during `astro dev`, so search works
 // in dev after at least one `npm run build`.
@@ -45,9 +46,16 @@ export default defineConfig({
   // Pagefind's text extraction of adjacent spans (e.g. job titles + dates).
   compressHTML: true,
   markdown: {
+    syntaxHighlight: {
+      type: "shiki",
+      excludeLangs: ["mermaid"]
+    },
     processor: unified({
       remarkPlugins: [remarkMath],
-      rehypePlugins: [[rehypeKatex, { output: 'htmlAndMathml', strict: 'error' }]],
+      rehypePlugins: [
+        [rehypeKatex, { output: 'htmlAndMathml', strict: 'error' }],
+        [rehypeMermaid, { strategy: "img-svg", dark: true, colorScheme: "forest" }]
+      ],
     }),
     // Emit --astro-code-* variables instead of fixed hex colors, so code
     // blocks follow the active palette (defined in public/css/style.css).
