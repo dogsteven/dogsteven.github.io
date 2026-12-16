@@ -212,9 +212,7 @@ The context only completes the current wait when it is waiting and the notificat
 ```csharp
 if (IsWaiting && _progression == waitTimeout.Progression)
 {
-    CompleteCurrentCommand(
-        _valueSerializer.Serialize(false),
-        true);
+    CompleteCurrentCommand(_valueSerializer.Serialize(false), true);
 
     IsWaiting = false;
 }
