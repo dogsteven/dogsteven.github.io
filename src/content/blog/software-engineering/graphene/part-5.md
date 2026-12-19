@@ -1,74 +1,107 @@
 ---
-title: "[Graphene's Journal] Part 5: Implementing the In-Memory Execution Model"
-description: "The implementation of Graphene's in-memory execution model, covering orchestration advancement, notification handling, replay, and shutdown."
-date: 2026-12-18
+title: "[Graphene's Journal] Part 5: Implementing the In-Memory Execution Core"
+description: "Implementing the in-memory execution model."
+date: 2026-12-19
 tags:
   - Graphene
 draft: false
 ---
 
-In [Part 4](/blog/software-engineering/graphene/part-4), I designed the execution model for Graphene workflow instances. It defines two operations: advancing the main orchestration and handling notifications. I also introduced Execution History as the authoritative record of an instance's progress.
+In [Part 4](/blog/software-engineering/graphene/part-4), I established the execution model for Graphene. A Workflow Instance has two independent execution paths: advancing the main orchestration and handling notifications. Its Execution History is the authoritative record of execution, while the Notification Inbox buffers asynchronously delivered notifications.
 
-[Part 4.5](/blog/software-engineering/graphene/part-4-5) revisited the consistency requirements for these operations. Orchestration advancement must have a stable execution boundary, while notification handling must preserve the ordering of notifications.
+In [Part 4.5](/blog/software-engineering/graphene/part-4.5), I revisited the consistency requirements behind this model. The original trace-stability argument was insufficient, because compatible execution-history prefixes do not guarantee consistency between committed histories and external side effects. The revised design gives the two paths different guarantees:
 
-With these decisions in place, I started implementing the in-memory execution model. The complete implementation is available in the [reference/execution-core branch](https://github.com/dogsteven/Graphene/tree/reference/execution-core).
+- An orchestration advancement must reach a stable execution boundary. Executing the same advancement task from the same starting execution history must produce the same resulting execution history.
+- Notification handling is side-effect-free before commit, and its results preserve notification ordering. Different execution attempts may therefore process different numbers of notifications and still remain compatible.
+
+This part implements the in-memory execution core, which holds the state of a Workflow Instance while it advances, handles notifications, and produces execution events. I won't cover notification handling itself, because it is straightforward. The code shown demonstrates the decisions rather than being final.
 
 ## Advancing the Main Orchestration
 
-The execution context advances the main orchestration through `IWorkflowDriver`. Each advancement supplies the outcome of the previous command and receives the next command.
+### Transient Failures
+
+Graphene lets action authors define actions and handle their transient failures. They know best whether to retry, back off, or recover some other way. When their strategy doesn't work, the action reports the transient failure back to Graphene, which dead-letters the instance so that a human operator can handle it manually.
+
+This interacts with the stable boundary. Every advancement task must continue until it reaches a true wait or performs the configured maximum number of advancements. If a transient failure stops a task halfway, the outer layer has to dead-letter the instance and also persist enough information that, when an operator resumes it, execution continues to the stable boundary of the ongoing task.
+
+So the advancement result reports the number of successful advancements:
 
 ```csharp
-public interface IWorkflowDriver
+public readonly struct ExecutionAdvancement
 {
-    Task<WorkflowDriverAdvancement> Advance(byte[] outcome);
+    public readonly ExecutionAdvancementStatus Status;
 
-    // Other operations...
+    public readonly int NumberOfSuccessAdvancements;
+
+    public readonly byte[]? TransientFailure;
 }
 ```
 
-The driver interface requires the execution context to retain the outcome of the previously completed command. The first advancement uses an initial outcome; each subsequent advancement uses the outcome produced by the preceding command.
+For example, with a limit of ten advancements and a failure after four, the outer layer persists "four done" along with the dead-letter record. On resumption, six advancements remain, and the task reaches the same boundary it would have reached without the failure.
 
-A simplified advancement loop looks like this:
+The execution context derives the count from the execution events produced during the current call:
 
 ```csharp
-byte[] previousOutcome = initialOutcome;
+var baseline = _pendingExecutionEvents.Count;
+var numberOfSuccessAdvancements = 0;
 
-while (true)
+while (numberOfSuccessAdvancements < maximumNumberOfAdvancements)
 {
-    var advancement = await driver.Advance(previousOutcome);
+    var (status, transientFailure) = await AdvanceOne();
 
-    if (advancement.Status != AdvancementStatus.Progressed)
-        break;
+    numberOfSuccessAdvancements = _pendingExecutionEvents.Count - baseline;
 
-    var command = advancement.Command;
-    var result = await ExecuteCommand(command);
-
-    if (!result.IsSuccessful)
-        break;
-
-    previousOutcome = result.Payload;
+    // Handle the advancement status.
 }
 ```
 
-The execution context maintains this state in `_previousOutcome`. When a command completes, its outcome becomes the input to the next driver advancement.
+### Retaining State Between Driver Advancements
 
-## Retaining the Current Command
+The driver's `Advance` takes the outcome of the previous command and returns the next command, so the execution context must retain that outcome between calls.
 
-Some commands cannot complete during the advancement attempt in which they are obtained.
-
-An action invocation may exhaust the retry attempts provided by the execution environment. A wait command may enter a waiting state and remain incomplete until a notification arrives. Registering a wait timeout may also exhaust its retry attempts.
-
-The execution context must retain the command across advancement attempts. Otherwise, after an incomplete command, the next attempt would ask the driver for another command without having an outcome for the current one.
-
-I introduced `_currentCommand` to retain the command being processed:
+There is also an intermediate state: the context may have fetched a command from the driver without having completed it, as when an action invocation hits a transient failure. The next advancement must then retry that command rather than call `Advance` again, so the context retains the current command too:
 
 ```csharp
+private byte[] _previousOutcome;
+
 private IDriverCommand? _currentCommand;
 ```
 
-The driver is advanced only when `_currentCommand` is null. If a command remains incomplete, the next advancement attempt continues processing that command.
+The driver is asked for a command only when none is outstanding:
 
-When a command completes, the execution context updates its previous outcome, clears the current command, and increments its progression:
+```csharp
+if (_currentCommand == null)
+{
+    var advancement = await SerializeDriverAccess(() => _driver.Advance(_previousOutcome));
+
+    switch (advancement.Status)
+    {
+        case WorkflowDriverAdvancement.AdvancementStatus.Progressed:
+            _currentCommand = advancement.Command;
+            break;
+
+        // Handle completion and failure.
+    }
+}
+```
+
+A transient failure leaves `_currentCommand` untouched:
+
+```csharp
+var result = await _environment.InvokeAction(
+    actionName,
+    payload,
+    _shutdownTokenSource.Token);
+
+if (!result.IsSuccessful)
+{
+    return (ExecutionAdvancementStatus.TransientlyFailed, result.Payload);
+}
+
+CompleteCurrentCommand(result.Payload);
+```
+
+Only a success stores the outcome and clears the command:
 
 ```csharp
 private void CompleteCurrentCommand(byte[] outcome)
@@ -79,164 +112,143 @@ private void CompleteCurrentCommand(byte[] outcome)
 }
 ```
 
-The progression counter is used to associate wait timeout notifications with the wait that registered them.
+## Matching Wait Timeouts
 
-## Matching Wait Timeout Notifications
+A wait can register a timeout, and the timeout notification is delivered asynchronously. One problem follows: a notification from an old wait can arrive and be handled while a newer wait is active. For example, an instance registers a timeout, completes the wait through an external signal, and advances to another wait. The old notification then arrives and would complete the new wait. The instance identifier cannot tell the two apart, since both belong to the same instance.
 
-A wait timeout notification can arrive after its corresponding wait has already completed. Since notifications are buffered, an outdated timeout may be processed while the workflow is waiting at a subsequent wait point.
-
-Checking only `IsWaiting` would allow that notification to complete the wrong wait.
-
-The execution context associates each timeout registration with its current progression:
+The two waits need to be matched with their own notifications, which is why I introduce **progression**. It increments whenever the current command completes, as `CompleteCurrentCommand` above shows. A timeout registration carries the progression of its wait:
 
 ```csharp
 await _environment.RegisterWaitTimeout(
     InstanceId,
     _progression,
     timeoutInSeconds,
-    shutdownToken);
+    _shutdownTokenSource.Token);
 ```
 
-The timeout notification carries the progression supplied during registration:
+The timeout notification carries it back, and the handler completes the wait only if it matches:
 
 ```csharp
-public sealed class WaitTimeoutNotification : INotification
+case WaitTimeoutNotification waitTimeout:
+    if (_isWaiting && _progression == waitTimeout.Progression)
+    {
+        CompleteCurrentCommand(_valueSerializer.Serialize(false));
+        _isWaiting = false;
+    }
+
+    break;
+```
+
+An old notification is still delivered and handled, but its progression no longer matches, so it does nothing.
+
+## Recording Execution Events
+
+The Execution History has to hold enough information to replay and to detect drift. Replay must be fast, and detection must be accurate enough, though not absolutely accurate. That is why I don't record every byte of every input.
+
+### Notification Events
+
+Notification handlers are deterministic, so the execution event can replicate the notification itself, and replay invokes the same handler with it. The events are designed around that:
+
+```csharp
+public sealed class SignalHandledExecutionEvent : IExecutionEvent
+{
+    public string Channel { get; set; } = null!;
+
+    public byte[] Payload { get; set; } = null!;
+}
+
+public sealed class WaitTimeoutHandledExecutionEvent : IExecutionEvent
 {
     public int Progression { get; set; }
 }
 ```
 
-When handling the notification, the execution context checks whether the instance is waiting at the same progression:
+They are recorded after the notification is handled:
 
 ```csharp
-if (IsWaiting && _progression == waitTimeout.Progression)
+_pendingExecutionEvents.Add(new SignalHandledExecutionEvent
 {
-    CompleteCurrentCommand(Serialize(false));
-    IsWaiting = false;
+    Channel = signal.Channel,
+    Payload = signal.Payload
+});
+```
+
+### Command Events
+
+For commands, I record both the command and its outcome. For an action invocation, the command is the action name plus a payload, and I record a CRC32 checksum of the payload instead of the payload itself. It is cheap to compute, it is enough to notice that replay issues a different invocation than the recorded one, and its collision risk is acceptable for drift detection.
+
+```csharp
+public sealed class ActionInvokedExecutionEvent : IExecutionEvent
+{
+    public string ActionName { get; set; } = null!;
+
+    public byte[] Outcome { get; set; } = null!;
+
+    public uint Checksum { get; set; }
 }
 ```
 
-A timeout notification from an earlier wait is therefore ignored when the execution context has progressed to another wait point.
-
-The handled notification is still recorded in Execution History, including its progression. Replay uses this information to reconstruct the same state transition.
-
-## Handling Transient Failures
-
-The execution environment is responsible for retrying action invocations and wait timeout registrations. An unsuccessful action invocation or a `false` result from `RegisterWaitTimeout` means the environment has exhausted its retry attempts for that request.
-
-The execution context reports this condition as a transient failure and stops advancing the instance:
+The event is recorded only after the invocation succeeds:
 
 ```csharp
-public enum ExecutionAdvancementStatus
-{
-    Progressible,
-    Waiting,
-    Completed,
-    Failed,
-    TransientlyFailed
-}
-```
-
-The current command remains retained, and the previous outcome remains unchanged. The execution context does not request another command from the driver.
-
-The outer layer suspends the advancement task for this instance. In a messaging-based implementation, this suspension is represented by dead-lettering the task.
-
-An administrator can inspect the failure and resume the suspended execution. The advancement task then continues from the last committed execution history and retries the unfinished command. Once the transient failure is resolved, advancement can proceed to its stable boundary.
-
-This keeps retry exhaustion and execution suspension outside the workflow programming model. Workflow authors can write orchestration code without implementing infrastructure-level retry, suspension, or resumption logic.
-
-## Reconstructing the In-Memory State Through Replay
-
-The execution context accumulates state as it advances the orchestration and handles notifications. After a worker failure, this state must be reconstructed from Execution History.
-
-Replay also provides an opportunity to detect execution drift: the workflow may produce commands or state transitions that differ from those represented by the recorded history.
-
-The main design consideration was selecting the events needed to reconstruct the execution context and validate its progression.
-
-### Execution Events
-
-The implementation records the following events:
-
-| Event | Recorded information |
-|---|---|
-| `ActionInvokedExecutionEvent` | Action name, outcome, and payload checksum |
-| `WaitExecutedExecutionEvent` | Whether the execution entered the waiting state and the timeout |
-| `SignalHandledExecutionEvent` | Signal channel and payload |
-| `WaitTimeoutHandledExecutionEvent` | Progression of the timeout notification |
-| `ExecutionCompletedExecutionEvent` | Successful termination |
-| `ExecutionFailedExecutionEvent` | Failure information |
-
-An action invocation records its outcome because subsequent workflow progression depends on that value. The action name and payload checksum provide information for validating the command produced during replay.
-
-A wait event records whether the execution entered the waiting state and the timeout associated with the command. These values allow replay to validate the wait command and the evaluated condition.
-
-Signal events preserve the channel and payload passed to the workflow's signal handler. Timeout events preserve the progression associated with the notification, maintaining its relationship with the originating wait.
-
-Terminal events record whether the workflow completed or failed. The failure event also retains the failure message.
-
-Together, these events preserve the information needed to reconstruct the execution context.
-
-### Detecting Execution Drift
-
-During replay, the driver executes the workflow from its initial state. The execution context supplies recorded command outcomes and replays handled notifications. It then compares the driver's behavior against the recorded events.
-
-The implementation performs several checks:
-
-- The next command must have the expected type.
-- An action command must have the recorded action name.
-- Its payload checksum must match the recorded checksum.
-- A wait command must have the recorded timeout.
-- The evaluated wait condition must agree with whether the execution originally entered the waiting state.
-- The driver must report the expected completion or failure state.
-
-For action commands, the implementation records a CRC32 checksum of the command payload:
-
-```csharp
-new ActionInvokedExecutionEvent
+_pendingExecutionEvents.Add(new ActionInvokedExecutionEvent
 {
     ActionName = actionName,
     Outcome = result.Payload,
     Checksum = Crc32.HashToUInt32(invokeAction.Payload)
-};
+});
 ```
 
-Replay calculates the checksum from the command produced by the driver and compares it with the recorded value. A mismatch indicates that the workflow produced a different action payload at the corresponding point in its execution.
-
-When a check fails, the execution context throws `ExecutionDriftException`, which identifies the instance and progression where the mismatch occurred. The context is then invalidated.
-
-These checks are intentionally limited to information that can be compared efficiently during replay. The current implementation uses command type, action name, CRC32 payload checksum, wait configuration, wait-condition evaluation, and terminal status to detect meaningful divergence without requiring a complete comparison of the workflow's internal state.
-
-## Shutting Down the Execution Context
-
-The execution context must also coordinate shutdown with ongoing operations.
-
-The driver interface requires that at most one driver method execute at a time and that the driver cannot be accessed after shutdown. The execution context enforces serialized access through `SemaphoreSlim`:
+A wait records its timeout configuration and whether the context actually entered the waiting state:
 
 ```csharp
-private readonly SemaphoreSlim _semaphore;
+public sealed class WaitExecutedExecutionEvent : IExecutionEvent
+{
+    public bool DidWait { get; set; }
+
+    public double? TimeoutInSeconds { get; set; }
+}
 ```
 
-Driver operations acquire the semaphore before accessing the driver and check whether the execution context is still active. Notification handling uses the same synchronization mechanism.
+The replay logic is straightforward, so I won't go through it.
 
-Shutdown acquires the semaphore before marking the context inactive. This allows an operation already holding the semaphore to finish while preventing subsequent operations from accessing the driver.
+## Shutting Down an Execution Context
 
-Environment operations also need to cooperate with shutdown. Action invocation and timeout registration receive a cancellation token from the execution context:
+Shutdown needs more than serialized access to the driver. Once it is called, nothing may touch the driver except `Shutdown` itself. The context therefore has an active flag, and shutdown sets it to false as soon as it holds the semaphore. Every driver access checks the flag inside the same critical section, which is why the code is structured this way:
 
 ```csharp
-private readonly CancellationTokenSource _shutdownTokenSource;
-```
+private async Task<TValue> SerializeDriverAccess<TValue>(
+    Func<Task<TValue>> transaction)
+{
+    try
+    {
+        await _semaphore.WaitAsync();
 
-The shutdown process marks the context inactive under the semaphore, signals cancellation to environment operations, and then shuts down the driver.
+        if (!_isActive)
+        {
+            throw new ExecutionShutdownException();
+        }
+
+        return await transaction();
+    }
+    finally
+    {
+        _semaphore.Release();
+    }
+}
+```
 
 ```csharp
 public async Task Shutdown()
 {
-    await _semaphore.WaitAsync();
-
     try
     {
+        await _semaphore.WaitAsync();
+
         if (!_isActive)
+        {
             return;
+        }
 
         _isActive = false;
     }
@@ -250,30 +262,43 @@ public async Task Shutdown()
 }
 ```
 
-This provides serialized driver access, prevents new driver operations after shutdown begins, and gives ongoing environment operations an opportunity to stop cooperatively.
+Any driver operation already running finishes before `_isActive` becomes false, and every later operation fails the check, so the driver can then be shut down safely.
 
-## Reconsidering Failure Propagation
+Replaying an execution event is fast, and so is handling a notification. For both, the whole operation is the critical section.
 
-I initially introduced `ShouldPropagateFailure` to let workflow authors handle transient failures themselves, without depending on Graphene's dead-letter mechanism.
+The advancement path needs more care, because between driver interactions it calls the environment to invoke actions and register timeouts. Those calls have side effects and can take far longer than a driver operation. Holding the semaphore across them would make shutdown wait for an action to finish, so advancement takes the semaphore only around individual driver interactions, as `SerializeDriverAccess(() => _driver.Advance(...))` shows.
 
-This decision introduced a problem for replay. Executions starting from the same execution history can observe different sequences of transient failures. Since workflow authors could handle these failures in their orchestration code, those differences could lead to different control-flow paths. The resulting sequence of interactions with the driver would then diverge from the sequence represented by the execution history.
+As a consequence, shutdown does not wait for in-flight environment requests, so they must be told to stop another way. Every environment request receives a shared shutdown token, and shutdown cancels it right after marking the context inactive, asking the environment to stop cooperatively:
 
-I removed `ShouldPropagateFailure` and moved dead-letter handling directly into Graphene. Transient failures now cause Graphene to suspend the instance through its dead-letter mechanism, rather than exposing them as conditions for workflow authors to handle.
+```csharp
+result = await _environment.InvokeAction(
+    actionName,
+    payload,
+    _shutdownTokenSource.Token);
+```
 
-A dead-lettered instance does not handle notifications. This prevents notification handling from changing the instance's execution state while its advancement is suspended.
+A cancellation caused by this token is translated into `ExecutionShutdownException`, so the advancement path stops as a shutdown rather than a failure:
 
-This was a mistake in the original design. Allowing workflow authors to handle transient failures introduced nondeterminism into the orchestration's observable execution path, making reconstruction from execution history unreliable.
+```csharp
+catch (OperationCanceledException exception)
+    when (exception.CancellationToken == _shutdownTokenSource.Token)
+{
+    throw new ExecutionShutdownException();
+}
+```
+
+## A Decision I Eventually Dropped
+
+At first, I didn't want users of the library to use Graphene's dead-letter system. It is a dependency, and therefore a risk. So I added a `ShouldPropagateFailure` property to the action command definition, letting workflow authors handle transient failures inside the workflow or route them to their own dead-letter systems.
+
+After thinking it through, I found that this breaks the consistency requirement, because it creates divergence. One worker may receive a transient failure and the workflow handles it, while another worker executes the same action successfully. Their progressions differ, producing incompatible execution histories from the same starting history.
+
+So I dropped the property. Every transient failure that the action author's policy cannot handle now goes to Graphene's dead-letter system, and users of the library must accept that dependency and its risk as the trade-off for consistency.
 
 ## Closing
 
-The in-memory execution model is implemented around three components:
+The in-memory execution core can now advance a workflow across successive driver interactions and resume an unfinished advancement task after a transient failure. It matches wait timeouts to their waits through progression, produces the execution events needed for replay and drift detection, and shuts down with a clear boundary around driver access.
 
-- `WorkflowExecutionContext` maintains execution state and coordinates orchestration advancement, notification handling, replay, and shutdown.
-- `IWorkflowDriver` provides access to the workflow coroutine.
-- `IExecutionEnvironment` provides action invocation and wait timeout registration.
+We have now walked through all the technical decisions behind the in-memory execution core; the remaining work is largely implementation work, and the complete code is available in the [`feature/execution-core` branch](https://github.com/dogsteven/Graphene/tree/feature/execution-core?utm_source=chatgpt.com).
 
-The execution context exposes pending execution events to the outer layer. Persistence, task scheduling, and committing execution history remain responsibilities of that layer.
-
-The complete implementation is available in the [reference/execution-core branch](https://github.com/dogsteven/Graphene/tree/reference/execution-core).
-
-With the in-memory execution model in place, the next stage is integrating it with the infrastructure responsible for durable execution across workers and process failures.
+This is the in-memory foundation of a Workflow Instance. The surrounding layers can now build on it to advance and recover instances.
